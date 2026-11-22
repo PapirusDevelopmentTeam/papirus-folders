@@ -29,6 +29,10 @@ msg() {
 	printf "%s: %b\n" "$PROGNAME" "$*"
 }
 
+warn() {
+	msg "$*" >&2
+}
+
 verbose() {
 	[ -t 4 ] || return 0
 	msg "$@" >&4
@@ -52,11 +56,13 @@ usage() {
 	cat <<- EOF
 	USAGE
 	  $ $PROGNAME [options] -t <theme> {-C --color} <color>
+	  $ $PROGNAME [options] -t <theme> {-N --new} <color> --shadow <rrggbb> --accent-dark <rrggbb> --accent <rrggbb>
 	  $ $PROGNAME [options] -t <theme> {-D --default}
 	  $ $PROGNAME [options] -t <theme> {-R --restore}
 
 	OPERATIONS
 	  -C --color <color>  change color of folders
+	  -N --new <color>    create a new color scheme or modify an existing one
 	  -D --default        back to the default color
 	  -R --restore        restore the last used color from the config file
 
@@ -65,9 +71,14 @@ usage() {
 	  -o --once           do not save the changes to the config file
 	  -t --theme <theme>  make changes to the specified theme (Default: Papirus)
 	  -u --update-caches  update icon caches for Papirus and siblings
+	  -y --force          overwrite an existing color scheme without asking
 	  -V --version        print $PROGNAME version and exit
 	  -v --verbose        be verbose
 	  -h --help           show this help
+
+	NOTES
+	  Hex colors can be given as rrggbb or '#rrggbb'. Quote them when they
+	  start with '#' to prevent the shell from treating them as comments.
 	EOF
 
 	exit "${1:-0}"
@@ -111,6 +122,33 @@ _is_valid_color() {
 	done
 
 	return 1
+}
+
+# Validate a single hex: #rrggbb or rrggbb
+_is_valid_hex() {
+	local hex="$1"
+
+	[[ "$hex" =~ ^\#?[0-9A-Fa-f]{6}$ ]]
+}
+
+# Validate and normalize all hexes
+validate_hexes() {
+	local c valid=1
+	local -a colors=("$COLOR_SHADOW" "$COLOR_ACCENT_DARK" "$COLOR_ACCENT")
+
+	for c in "${colors[@]}"; do
+		if ! _is_valid_hex "$c"; then
+			err "Invalid hex color: '$c'. Must be in format #rrggbb or rrggbb"
+			valid=0
+		fi
+	done
+
+	[ "$valid" -eq 1 ] || fatal "One or more arguments have invalid hex colors."
+
+	# Add a leading '#' when it was omitted
+	COLOR_SHADOW="#${COLOR_SHADOW#\#}"
+	COLOR_ACCENT_DARK="#${COLOR_ACCENT_DARK#\#}"
+	COLOR_ACCENT="#${COLOR_ACCENT#\#}"
 }
 
 declare_colors() {
@@ -310,6 +348,62 @@ do_change_color() {
 	esac
 }
 
+confirm_overwrite() {
+	local answer=''
+
+	warn "The '$SELECTED_COLOR' color scheme already exists."
+	printf "%s: Overwrite it? [y/N] " "$PROGNAME" >&2
+	read -r answer || answer=''
+
+	case "$answer" in
+		[yY]|[yY][eE][sS]) return 0 ;;
+	esac
+
+	return 1
+}
+
+do_new_scheme() {
+	local color_exists=0
+
+	_is_valid_color "$SELECTED_COLOR" && color_exists=1
+
+	# No new colors were specified, so just switch to the existing scheme
+	if [ "$color_exists" -eq 1 ] && \
+		[ -z "$COLOR_SHADOW$COLOR_ACCENT_DARK$COLOR_ACCENT" ]; then
+		do_change_color
+		return
+	fi
+
+	# Check if new hex arguments are valid
+	validate_hexes
+	verify_privileges
+
+	if [ "$color_exists" -eq 1 ]; then
+		if [ "$FORCE" -ne 1 ] && ! confirm_overwrite; then
+			# Keep the existing scheme and switch to it
+			do_change_color
+			return
+		fi
+	fi
+
+	# Copy blue file folder, unless we are overwriting the blue scheme itself
+	if [ "$color_exists" -eq 0 ] || [ "$SELECTED_COLOR" != 'blue' ]; then
+		msg "Copying default files to color scheme..."
+		local regex_blue=".*-blue\(\.\|\-\).*"
+		find "$THEME_DIR"/*/places -type f -regex "$regex_blue" -print0 | while IFS= read -r -d '' src; do
+			dst="${src/blue/${SELECTED_COLOR}}";
+			cp -pf "$src" "$dst"
+		done
+	fi
+
+	# Replace hex values
+	local regex=".*-${SELECTED_COLOR}\(\.\|\-\).*"
+	find "$THEME_DIR"/*/places -type f -regex "$regex" -print0 | xargs --null sed -i -e "s/#1d344f/$COLOR_SHADOW/g" -e "s/#4877b1/$COLOR_ACCENT_DARK/g" -e "s/#5294e2/$COLOR_ACCENT/g"
+
+	# Change theme to newly created theme
+	do_change_color
+}
+
 do_revert_default() {
 	verify_privileges
 
@@ -424,10 +518,15 @@ parse_args() {
 			--theme)          args+=( -t ) ;;
 			--update-caches)  args+=( -u ) ;;
 			--verbose)        args+=( -v ) ;;
+			--force)          args+=( -y ) ;;
 			--color|--colour) args+=( -C ) ;;
+			--new)			  args+=( -N ) ;;
 			--default)        args+=( -D ) ;;
 			--restore)        args+=( -R ) ;;
 			--version)        args+=( -V ) ;;
+			--shadow)		  args+=( -s ) ;;
+			--accent-dark)    args+=( -d ) ;;
+			--accent)         args+=( -a ) ;;
 			--[0-9a-zA-Z]*)
 				err "illegal option -- '$arg'"
 				usage 2
@@ -439,9 +538,12 @@ parse_args() {
 	# Reset the positional parameters to the short options
 	set -- "${args[@]}"
 
-	while getopts ":C:DRlot:uvVh" opt; do
+	while getopts ":C:N:DRlot:uvVhys:d:a:" opt; do
 		case "$opt" in
 			C ) OPERATIONS+=("change-color")
+				SELECTED_COLOR="$OPTARG"
+				;;
+			N ) OPERATIONS+=("new-scheme")
 				SELECTED_COLOR="$OPTARG"
 				;;
 			D ) OPERATIONS+=("revert-default") ;;
@@ -451,10 +553,14 @@ parse_args() {
 			t ) THEME_NAME="$OPTARG" ;;
 			u ) OPERATIONS+=("update-icon-caches") ;;
 			v ) VERBOSE=1 ;;
+			y ) FORCE=1 ;;
 			V ) printf "%s %s\n" "$PROGNAME" "$VERSION"
 				exit 0
 				;;
 			h ) usage 0 ;;
+			s ) COLOR_SHADOW="$OPTARG" ;;
+			d ) COLOR_ACCENT_DARK="$OPTARG" ;;
+			a ) COLOR_ACCENT="$OPTARG" ;;
 			: ) err "option requires an argument -- '-$OPTARG'"
 				usage 2
 				;;
@@ -478,6 +584,7 @@ main() {
 	declare THEME_NAME="${THEME_NAME:-Papirus}"
 	declare -i VERBOSE="${VERBOSE:-0}"
 	declare -i ONCE="${ONCE:-0}"
+	declare -i FORCE="${FORCE:-0}"
 	declare -A DEFAULT_COLORS=(
 		['Papirus']='blue'
 		['Papirus-Dark']='blue'
@@ -515,6 +622,9 @@ main() {
 		case "$operation" in
 			change-color)
 				do_change_color
+				;;
+			new-scheme)
+				do_new_scheme
 				;;
 			revert-default)
 				do_revert_default
